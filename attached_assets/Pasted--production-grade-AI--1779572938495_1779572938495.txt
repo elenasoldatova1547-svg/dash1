@@ -1,0 +1,339 @@
+Собери production-grade веб-дашборд для AI-агента-классификатора (медицинский пилот). Показываю воркшоп студентам, нужно эффектно визуализировать обе плоскости: **качество модели через eval-прогоны** и **production flow через shadow run decisions**.
+
+# Архитектура (СТРОГО — single web app, без artifacts/microservices)
+
+**Это должен быть единый Node.js web service**, не artifact-based проект, не отдельный API + отдельный frontend.
+
+- ОДИН Repl, ОДИН process, ОДИН port (process.env.PORT или 3000)
+- Express отдаёт HTML на `GET /` (через res.sendFile из public/index.html)
+- Express отдаёт JSON на `GET /api/runs`, `GET /api/decisions`, `POST /api/trigger-eval`
+- Frontend — статический HTML+JS в `public/`, без сборки (без Vite, Webpack, Next.js)
+- Деплой через стандартный Replit Deployments как web service (не как API-only artifact)
+
+**ЕСЛИ Replit предлагает создать отдельные artifacts (api + react-vite) — НЕ соглашаться.** Делать всё в одном проекте, как обычный Node.js Repl.
+
+# Стек (строго, без альтернатив)
+
+- **Backend**: Node.js 20 + Express 4
+- **Frontend**: server-rendered HTML + Tailwind CSS через CDN + Chart.js через CDN + Inter font из Google Fonts. Vanilla JS только, без React/Vue/jQuery/Bootstrap.
+- **Google Sheets API**: пакет `googleapis` (v131+)
+- **Service account auth**: JSON из `process.env.GOOGLE_SERVICE_ACCOUNT_JSON` (парсить через JSON.parse)
+
+Запрещено: React, Vue, Angular, Next.js, Bootstrap, jQuery, Vite, Webpack, любые сборщики, inline styles (только Tailwind utility-классы), font-family кроме Inter, разделение на отдельные artifacts.
+
+# Структура файлов (плоский single-app проект)
+
+```
+project/                  ← root единого Repl, не artifact
+├── index.js              ← Express server (HTML + API endpoints, один process)
+├── public/
+│   ├── index.html        ← Dashboard HTML (server-side, нет сборки)
+│   └── client.js         ← Vanilla JS, дёргает /api/* fetchем
+├── package.json          ← scripts.start = "node index.js"
+└── .replit               ← run = "node index.js", entrypoint = "index.js"
+```
+
+В Express: `app.use(express.static('public'))` для отдачи статики, `app.get('/', ...)` явно отдаёт index.html на корневой роут, `app.get('/api/...', ...)` для JSON. Всё на одном порту.
+
+**НЕ создавать**: artifacts/api/, artifacts/frontend/, отдельные подмодули, microservices, monorepo с workspaces. Одна папка, плоско.
+
+# Environment variables (из process.env)
+
+- `GOOGLE_SERVICE_ACCOUNT_JSON` — JSON-string Service Account
+- `SHEET_ID_EVAL_LOG` — ID Sheet с регрессионным логом
+- `SHEET_ID_DECISIONS` — ID Sheet с production decisions (есть вкладка `decisions` + вкладка `escalations`)
+- `N8N_WEBHOOK_URL` — webhook URL для запуска eval workflow
+- `PORT` — порт сервера (default 3000, Replit подставляет свой через env)
+
+# Endpoints
+
+## GET /
+
+Отдаёт `public/index.html`.
+
+## GET /api/runs
+
+Читает Sheet `SHEET_ID_EVAL_LOG`, range `eval_log!A:Z`. Первая строка = headers, остальные строки в массив объектов.
+
+**Группирует по `run_id`**, для каждого run считает:
+- `run_id`
+- `timestamp` (минимальный по строкам этого run)
+- `total_cases` (число строк)
+- `accuracy_primary` (главная метрика, см. автодетект)
+- `accuracy_secondary` (вторичная)
+- `avg_quality_score` (для G2: среднее по `agent_quality_score`; для G1: null)
+- `knowledge_version` (берётся из первой строки этого run)
+
+**Автодетект группы** по headers первой строки:
+- Есть колонка `match_top1` → **Group 1 (medical diagnosis)**:
+  - `accuracy_primary` = % строк где `match_top1 === 'TRUE'`
+  - `accuracy_secondary` = % строк где `match_top3 === 'TRUE'`
+  - Labels: primary = `match_top1_pct`, secondary = `match_top3_pct`
+- Есть колонка `match_count_close` → **Group 2 (medical audit)**:
+  - `accuracy_primary` = % строк где `match_count_close === 'TRUE'`
+  - `accuracy_secondary` = % строк где `match_quality_close === 'TRUE'`
+  - Labels: primary = `match_count_close_pct`, secondary = `match_quality_close_pct`
+
+Возвращает JSON:
+```json
+{
+  "group_detected": "G1" | "G2",
+  "metric_primary_label": "match_top1_pct",
+  "metric_secondary_label": "match_top3_pct",
+  "runs": [
+    {
+      "run_id": "2026-05-20_14-30-15",
+      "timestamp": "2026-05-20T14:30:15Z",
+      "total_cases": 7,
+      "accuracy_primary": 71.4,
+      "accuracy_secondary": 85.7,
+      "avg_quality_score": null,
+      "knowledge_version": "manual_2026-05-20_14-30-15"
+    }
+  ]
+}
+```
+
+Сортировка runs по timestamp по возрастанию.
+
+## GET /api/decisions
+
+Читает Sheet `SHEET_ID_DECISIONS`, два диапазона:
+- `decisions!A:Z` — основные production-решения
+- `escalations!A:Z` — эскалации flag_for_human_review
+
+Возвращает JSON:
+```json
+{
+  "group_detected": "G1" | "G2",
+  "recent_decisions": [...],  // последние 20 строк из decisions, отсортированы по timestamp desc
+  "aggregates": {
+    "total_decisions": 142,
+    "avg_confidence": 0.78,           // только G1, среднее agent_confidence
+    "avg_quality_score": 7.4,         // только G2, среднее agent_quality_score
+    "most_common_label": "J06.9",     // G1: моДА по agent_top1_icd; G2: моДА по agent_top_severity
+    "high_severity_count": 12,        // G2: число рекомендаций где agent_top_severity='high'
+    "escalations_count": 8            // число строк в escalations Sheet
+  }
+}
+```
+
+**Автодетект группы** для decisions:
+- Есть колонка `agent_top1_icd` → G1
+- Есть колонка `agent_recommendations_count` → G2
+
+В `recent_decisions` каждая строка — это объект с полями из Sheet headers (timestamp, case_id, patient_age, и т.д.). Не нужно фильтровать колонки — фронтенд сам выберет нужные.
+
+## POST /api/trigger-eval
+
+Делает `fetch(process.env.N8N_WEBHOOK_URL, { method: 'POST' })`. С try/catch.
+
+Возвращает:
+- Успех: `{status: 'triggered', timestamp: new Date().toISOString()}`
+- Ошибка: `{status: 'error', message: err.message}`
+
+# UI — Dashboard страница
+
+## Layout (desktop первичный, mobile responsive)
+
+```
+┌────────────────────────────────────────────────────────────────┐
+│ Header                                                          │
+│ ├ Logo dot + название «Medical Group X — Run Dashboard»        │
+│ └ Status indicator + last refresh time + group badge (G1/G2)   │
+├────────────────────────────────────────────────────────────────┤
+│ Section 1: КАЧЕСТВО МОДЕЛИ (Eval)                              │
+│  ├ Section title: «Прогоны eval — regression accuracy»          │
+│  ├ KPI Grid Row 1 — 4 cards (responsive 4/2/1):                │
+│  │   Latest run primary accuracy | Delta vs previous           │
+│  │   Total runs                  | Avg secondary metric        │
+│  ├ Chart: line — primary + secondary accuracy по runs           │
+│  └ Table: последние 5 runs                                     │
+│       Cols: timestamp short | run_id short | cases             │
+│             | primary % | secondary % | delta | knowledge_ver  │
+├────────────────────────────────────────────────────────────────┤
+│ Section 2: PRODUCTION (Shadow run decisions)                    │
+│  ├ Section title: «Решения агента в production»                │
+│  ├ KPI Grid Row 2 — 4 cards:                                   │
+│  │   Total decisions       | Avg confidence (G1) / quality (G2)│
+│  │   Most common label     | Escalations count (rose если >0) │
+│  ├ Table: последние 20 decisions, scrollable, filterable        │
+│  │   G1 cols: timestamp | case_id | patient (age/sex)          │
+│  │            | top1 ICD (цветная пилюля) | confidence | excerpt│
+│  │   G2 cols: timestamp | case_id | patient | visit_type        │
+│  │            | recs count | quality | top severity badge | excerpt │
+│  │   Flagged rows (есть в escalations Sheet) — amber-50 фон     │
+│  └ Filter input: фильтр по case_id (typeahead)                 │
+├────────────────────────────────────────────────────────────────┤
+│ Action bar:                                                     │
+│  [🔄 Обновить данные]   [▶ Запустить eval]                     │
+└────────────────────────────────────────────────────────────────┘
+```
+
+## Стиль — Linear/Vercel/Notion vibe
+
+- **Цвета**: `bg-slate-50` body, `bg-white` cards с `border border-slate-200`, `text-slate-900` headings, `text-slate-500` labels/subtext, `text-blue-600` accents
+- **Section title**: text-lg font-semibold tracking-tight text-slate-900 + subtle subtitle text-sm text-slate-500
+- **Match статусы**: TRUE → `bg-emerald-50 text-emerald-700 px-2 py-0.5 rounded` (пилюля), FALSE → `bg-rose-50 text-rose-700`, PENDING → `bg-slate-100 text-slate-600`
+- **Delta**: положительная → `text-emerald-600` с ↑, отрицательная → `text-rose-600` с ↓, нулевая → `text-slate-500` с —
+- **Severity badges** (для G2 decisions table): high → `bg-rose-100 text-rose-800`, medium → `bg-amber-100 text-amber-800`, low → `bg-slate-100 text-slate-700`
+- **ICD pill coloring** (для G1 decisions table — раскраска по системам МКБ-10): функция `getIcdColor(code)`, цвет по первой букве кода:
+  - `J*` (респираторные: J06.9 ОРВИ, J18 пневмония, J20 бронхит, J44 ХОБЛ) → `bg-emerald-50 text-emerald-800`
+  - `I*` (кардиоваскулярные: I10 гипертония, I20 стенокардия, I21 инфаркт, I50 сердечная недостаточность) → `bg-blue-50 text-blue-800`
+  - `M*` (опорно-двигательные: M79.1 миалгия) → `bg-slate-100 text-slate-700`
+  - `R*` (симптомы и признаки: R07 боль в груди, R10 боль в животе) → `bg-amber-50 text-amber-800`
+  - `K*` (пищеварительные: K58 СРК, K59 функциональные расстройства) → `bg-purple-50 text-purple-800`
+  - `E*` (эндокринные: E11 СД2) → `bg-pink-50 text-pink-800`
+  - значение `flagged` (эскалация, не реальный ICD) → `bg-amber-100 text-amber-800` с маленькой иконкой ⚠
+  - всё прочее → `bg-slate-100 text-slate-700`
+  - формат пилюли: `<span class="px-2 py-0.5 rounded text-xs font-medium">J06.9</span>`
+- **Typography**: Inter font, `tracking-tight` для крупных чисел, `font-medium` для labels
+- **KPI numbers крупно**: `text-4xl font-bold tracking-tight text-slate-900`. Labels мелким: `text-xs uppercase tracking-wide text-slate-500 font-medium`
+- **Cards**: `rounded-xl border border-slate-200 bg-white p-6 shadow-sm hover:shadow-md transition-shadow`
+- **Section разделитель**: между Section 1 и Section 2 — `border-t border-slate-200 my-12`
+- **Tables**: `min-w-full text-sm`, header row — `bg-slate-50 text-slate-600 text-xs uppercase tracking-wide`, rows — `divide-y divide-slate-100`, cells — `px-4 py-3`
+- **Spacing**: gap-6 между cards, gap-3 внутри, max-w-7xl mx-auto px-8 py-12 для container
+- **Кнопки**: primary — `bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-medium transition-colors`, secondary — `bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 px-4 py-2 rounded-lg`
+- **Status dots**: small circle 8px, `bg-emerald-500` (online), `bg-rose-500` (error)
+
+## Chart.js настройки
+
+- Type: `line`
+- Datasets: 2 линии (primary + secondary), tension 0.3 для smooth, point radius 4, hover radius 6
+- Colors: primary линия `rgb(16, 185, 129)` (emerald-500), secondary `rgb(59, 130, 246)` (blue-500)
+- Y axis: 0–100, label «%»
+- X axis: run_id (короткая версия — first 16 chars timestamp), label «Прогон»
+- Legend: top, padding 10
+- Tooltip: показывать все 2 линии + total_cases + knowledge_version при hover
+- responsive: true, maintainAspectRatio: false, container height 320px
+
+## Конкретные KPI карточки
+
+### Section 1 (Eval) — 4 карточки
+
+1. **Latest match accuracy** — большое число (primary метрика последнего run, например `100%`), под ним мелким `match_top1_pct` / `match_count_close_pct` (соответственно G1/G2)
+2. **Delta vs previous** — большое число вида `+14 пп` (зелёным) / `-3 пп` (розовым) / `—` (серым), под ним мелким «к предыдущему прогону»
+3. **Total runs** — число прогонов, под ним «за NhNm» (диапазон времени между первым и последним run)
+4. **Avg secondary metric** — для G1 среднее `match_top3_pct` по всем runs (число `96%`), для G2 среднее `match_quality_close_pct`
+
+### Section 2 (Production) — 4 карточки
+
+1. **Total decisions** — общее число строк в Sheet `decisions` (например `12`), под ним «за NhNm» или «всего»
+2. **Avg confidence** (G1) / **Avg quality** (G2) — большое число (`0.79` / `7.4`), под ним диапазон в формате «диапазон 0.42–0.92» (мелким)
+3. **Most common label** — для G1 показывает самый частый `agent_top1_icd` как **цветную пилюлю в крупном размере** (text-3xl) — например `J06.9` на emerald фоне; под ним «3 из 12 кейсов». Для G2 — показывает наиболее частый `agent_top_severity` (high/medium/low) как severity badge с числом
+4. **Escalations count** — число строк в Sheet `escalations`. Если >0 — число рисуется `text-rose-600` (красный) + под ним мелким «требуют разбора». Если 0 — число серым с подписью «нет открытых»
+
+## Поведение
+
+- **Initial load**: одновременно дёргаются /api/runs и /api/decisions. Skeleton placeholders в KPI cards (`animate-pulse bg-slate-200 rounded`) пока загружается.
+- **Auto-refresh**: каждые 30 секунд background fetch обоих endpoints + перерисовка без перезагрузки страницы. Не дёргать если страница в неактивной вкладке (через `document.visibilityState`).
+- **Manual refresh**: кнопка → spinner иконка вращается на 1 сек → re-fetch
+- **Trigger eval**: кнопка → confirm dialog «Запустить новый eval прогон? Займёт ~1–2 минуты.» → fetch POST /api/trigger-eval → toast (зелёный, в правом верхнем углу) «Eval запущен, новые данные через минуту» → auto-refresh через 60 сек
+- **Filter в decisions table**: input с placeholder «фильтр по case_id», typeahead, отфильтрованные строки скрываются через CSS `hidden`
+- **Empty state Section 1**: если `runs.length === 0` — большая карточка «Прогонов eval ещё не было» с CTA-кнопкой «Запустить первый eval»
+- **Empty state Section 2**: если `recent_decisions.length === 0` — карточка «Production decisions ещё нет» с пояснением «Скопируй файл в inbox/ папку, агент отработает автоматически»
+- **Error state**: если запрос упал — красная карточка в начале секции с текстом ошибки + кнопка retry
+- **Toast notifications**: правый верхний угол, появляется на 4 секунды с slide-in анимацией, потом fade-out. Зелёный для success, красный для error.
+
+## Подсветка flagged rows
+
+В таблице decisions: если для `case_id` есть запись в Sheet `escalations` — строка отрисовывается с **фоном `bg-amber-50`** и иконкой `⚠` слева от case_id (или маленькая amber-полоска `border-l-2 border-amber-500` слева). Hover на строке показывает tooltip с `reason` из escalations Sheet.
+
+Логика: на бэкенде в /api/decisions для каждой строки decisions добавь поле `is_flagged: true/false` сравнивая case_id со списком из escalations. На фронте проверяй это поле при рендере row.
+
+## Короткая запись knowledge_version
+
+В таблице runs колонка `knowledge_version` показывается **коротко**:
+- Если значение начинается с `manual_` — берётся только последняя часть времени (последние 5 символов перед концом, например `14-43`)
+- Если есть короткий тег (например `v1`, `v2`) — показывается как есть
+- Если совсем длинная строка — обрезается до 12 символов с `…` в конце
+- Tooltip на hover показывает полное значение
+
+Цель — таблица не разъезжается из-за длинных knowledge_version вроде `manual_2026-05-20_14-30-15`.
+
+## HTML escape
+
+Все значения из Google Sheets экранировать перед вставкой в DOM. Функция:
+```js
+function escapeHtml(s) {
+  if (s == null) return '';
+  return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+```
+Не используй innerHTML с user data без escapeHtml.
+
+# Примеры данных для теста
+
+## G1 eval_log row пример:
+```
+timestamp=2026-05-20T14:30:15Z, run_id=2026-05-20_14-30-15, case_id=case_10,
+patient_age=32, patient_sex=ж, input_excerpt="Лид жалуется на простуду...",
+agent_top1_icd=J06.9, agent_top1_name="ОРВИ", agent_top3_icds="J06.9; J00; J02.9",
+agent_confidence=0.85, agent_reasoning="Катаральные явления, лёгкие чистые...",
+agent_recommended_tests="", agent_red_flags_count=0,
+expert_top1_icd=J06.9, expert_top1_name="ОРВИ", expert_top3_icds="J06.9; J00; J02.9",
+expert_reasoning="Стандартная клиника ОРВИ...",
+match_top1=TRUE, match_top3=TRUE, match_summary="top1 ✓; top3 ✓",
+knowledge_version=manual_2026-05-20_14-30-15
+```
+
+## G1 decisions row пример (12 полей):
+```
+timestamp, case_id, patient_age, patient_sex, input_excerpt,
+agent_top1_icd, agent_top1_name, agent_top3_icds, agent_confidence,
+agent_reasoning, agent_recommended_tests, agent_red_flags_count
+```
+
+## G2 eval_log row пример:
+```
+timestamp, run_id, case_id, patient_age, patient_sex, visit_type, input_excerpt,
+agent_recommendations_count=0, agent_quality_score=9, agent_top_recommendation="",
+agent_severity_high_count=0, agent_severity_medium_count=0, agent_severity_low_count=0,
+agent_reasoning="...", agent_context_adaptations="",
+expert_recommendations_count=0, expert_quality_score=9, expert_recommendations="",
+expert_reasoning="...",
+match_count_close=TRUE, match_quality_close=TRUE, match_summary="count ✓; quality ✓",
+knowledge_version
+```
+
+## G2 decisions row пример (14 полей):
+```
+timestamp, case_id, patient_age, patient_sex, visit_type, input_excerpt,
+agent_recommendations_count, agent_quality_score, agent_top_recommendation,
+agent_top_severity, agent_severity_high_count, agent_severity_medium_count,
+agent_severity_low_count, agent_reasoning, agent_context_adaptations
+```
+
+## Escalations row пример (одинаковый G1/G2):
+```
+case_id, reason, severity
+```
+
+# Требования к коду
+
+- Все ENV vars через `process.env`, никаких hardcoded credentials
+- Express error middleware для unhandled rejections
+- В `index.js` структура по секциям с comments:
+  ```
+  // --- Express setup ---
+  // --- Google Sheets API helpers ---
+  // --- /api/runs ---
+  // --- /api/decisions ---
+  // --- /api/trigger-eval ---
+  // --- Static frontend ---
+  ```
+- В `package.json` `"scripts": { "start": "node index.js" }`, dependencies: express, googleapis
+- README не нужен
+
+# Финальная проверка
+
+Дашборд должен:
+- Запускаться как `node index.js` на одном порту, без отдельных подпроцессов
+- В Replit отображаться в preview pane (kind=web/app, не api)
+- Публиковаться через Replit Deployments в один клик как web service
+- Открываться без ошибок при пустом eval_log и пустом decisions (показывает empty states обеих секций)
+- Открываться с данными в обеих секциях (KPI + chart + 2 таблицы)
+- Auto-detect G1 vs G2 правильно (обе секции согласованно)
+- Filter по case_id работает в decisions table
+- Trigger eval кнопка отрабатывает
+- Выглядеть как production product, не как студенческая лаба. Без эмодзи в каждом заголовке. Без вычурных градиентов. Минималистично, чисто, читаемо. Linear/Vercel/Notion vibe.
